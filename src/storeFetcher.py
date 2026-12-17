@@ -1,8 +1,18 @@
+import json
+from typing import Any, Dict, List, Optional
+
 import aiohttp
-from bs4 import BeautifulSoup
-from typing import Optional, Dict, Any, List
+from bs4 import BeautifulSoup, Tag
+
+from src import config
+from src.utils.httpClient import get_text
+from src.utils.pricing import parse_price
 from src.utils.rateLimiter import RateLimiter
 from src.utils.safeLog import redact
+
+SEARCH_RESULTS_URL: str = "https://store.steampowered.com/search/results/"
+PAGE_SIZE: int = 50
+
 
 class StoreFetcher:
     """
@@ -22,149 +32,149 @@ class StoreFetcher:
         if not api_key or not steam_id:
             print("⚠️ Clés Steam manquantes pour récupérer les jeux possédés.")
             return []
-            
-        try:
-            params = {
-                'key': api_key,
-                'steamid': steam_id,
-                'format': 'json',
-                'include_played_free_games': True
-            }
-            async with session.get(self.url_player_service, params=params, timeout=10) as response:
-                response.raise_for_status()
-                data = await response.json()
-            games = data.get("response", {}).get("games", [])
-            owned_ids = [g["appid"] for g in games]
-            return owned_ids
-        except Exception as e:
-            print(f"❌ Erreur lors de la récupération des jeux possédés : {redact(e)}")
+
+        params = {
+            'key': api_key,
+            'steamid': steam_id,
+            'format': 'json',
+            'include_played_free_games': 'true'
+        }
+        text = await get_text(session, self.url_player_service, params=params, retries=1)
+        if text is None:
             return []
+        try:
+            games = json.loads(text).get("response", {}).get("games", [])
+        except (ValueError, AttributeError) as e:
+            print(f"❌ Réponse GetOwnedGames illisible : {redact(e)}")
+            return []
+        if not games:
+            print("⚠️ Aucun jeu possédé renvoyé : profil Steam privé ? (les jeux possédés ne seront pas exclus)")
+        return [g["appid"] for g in games]
 
     async def fetch_store(self, session: aiohttp.ClientSession) -> Optional[Dict[str, Any]]:
         """
         Récupère les données de la page d'accueil (featuredcategories).
         """
+        text = await get_text(session, self.url_store, headers=self.headers, retries=1)
+        if text is None:
+            return None
         try:
-            async with session.get(self.url_store, headers=self.headers, timeout=10) as response:
-                response.raise_for_status()
-                return await response.json()
-        except Exception as e:
-            print(f"❌ Erreur lors de la requête API Store : {redact(e)}")
+            return json.loads(text)
+        except ValueError:
             return None
 
-    async def fetch_bundles(self, session: aiohttp.ClientSession) -> List[Dict[str, Any]]:
+    @staticmethod
+    def _parse_rows(results_html: str) -> List[Dict[str, Any]]:
         """
-        Scrape la page Steam des bundles (category1=996) pour trouver les vrais bundles.
+        Extrait les entrées d'une page de résultats de recherche Steam.
+        Chaque entrée contient : kind ("App", "Sub" ou "Bundle"), id, name, url, price, app_ids.
+        Les entrées sans prix exploitable (gratuit, indisponible) sont ignorées.
         """
-        url = "https://store.steampowered.com/search/?category1=996"
-        bundles_found = []
+        soup = BeautifulSoup(results_html, 'html.parser')
+        entries: List[Dict[str, Any]] = []
+        for row in soup.find_all('a', {'class': 'search_result_row'}):
+            if not isinstance(row, Tag):
+                continue
+            item_key = str(row.get('data-ds-itemkey', ''))
+            kind, _, raw_id = item_key.partition('_')
+            if kind not in ("App", "Sub", "Bundle") or not raw_id.isdigit():
+                continue
+
+            price_div = row.find('div', {'class': 'discount_final_price'})
+            price = parse_price(price_div.text) if price_div else None
+            if price is None or price <= 0:
+                continue
+
+            title_span = row.find('span', {'class': 'title'})
+            app_ids = [int(i) for i in str(row.get('data-ds-appid', '')).split(',') if i.isdigit()]
+            if not app_ids:
+                continue
+            entries.append({
+                "kind": kind,
+                "id": raw_id,
+                "name": title_span.text.strip() if title_span else f"{kind}_{raw_id}",
+                "url": str(row.get('href', '')),
+                "price": price,
+                "app_ids": app_ids,
+            })
+        return entries
+
+    async def _fetch_search_page(self, session: aiohttp.ClientSession, start: int, extra: Dict[str, str]) -> Optional[List[Dict[str, Any]]]:
+        """
+        Télécharge une page de résultats (JSON "infinite scroll") triée par prix croissant.
+        Renvoie None en cas d'échec, [] si la page est vide.
+        """
+        params = {
+            "query": "", "start": str(start), "count": str(PAGE_SIZE),
+            "specials": "1", "sort_by": "Price_ASC",
+            "cc": "fr", "l": "french", "infinite": "1", "force_infinite": "1",
+            **extra,
+        }
+        text = await get_text(session, SEARCH_RESULTS_URL, params=params, headers=self.headers,
+                              limiter=self.rate_limiter, retries=2)
+        if text is None:
+            return None
         try:
-            async with session.get(url, headers=self.headers, timeout=10) as response:
-                response.raise_for_status()
-                text = await response.text()
-            soup = BeautifulSoup(text, 'html.parser')
-            
-            # search_result_row correspond aux entrées de la liste de recherche
-            rows = soup.find_all('a', {'class': 'search_result_row'})
-            for row in rows:
-                bundle_url = row.get('href', '')
-                title_span = row.find('span', {'class': 'title'})
-                title = title_span.text if title_span else "Unknown Bundle"
-                
-                price_div = row.find('div', {'class': 'discount_final_price'})
-                if not price_div:
-                    continue
-                    
-                price_text = price_div.text.replace('€', '').replace('$', '').replace(',', '.').strip()
-                try:
-                    price = float(price_text)
-                except ValueError:
-                    continue
-                
-                app_ids_str = row.get('data-ds-appid', '')
-                app_ids = [int(i) for i in app_ids_str.split(',') if i.isdigit()]
-                
-                if bundle_url and app_ids:
-                    bundles_found.append({
-                        "name": title,
-                        "url": bundle_url,
-                        "price": price,
-                        "app_ids": app_ids,
-                        "bundle_id": row.get('data-ds-packageid', str(app_ids[0])) 
-                    })
-                    
-        except Exception as e:
-            print(f"❌ Erreur lors de la récupération des bundles : {e}")
-            
-        return bundles_found
+            html = json.loads(text).get("results_html", "")
+        except ValueError:
+            print("❌ Réponse de recherche Steam illisible (JSON invalide).")
+            return None
+        return self._parse_rows(html)
 
     async def fetch_single_games(self, session: aiohttp.ClientSession) -> List[Dict[str, Any]]:
         """
-        Scrape la page Steam des jeux individuels (category1=998) en promotion (specials=1).
+        Parcourt les jeux en promotion (category1=998) du moins cher au plus cher,
+        et s'arrête dès que le prix dépasse MAX_SINGLE_PRICE (au-delà, les cartes ne remboursent pas).
         """
-        # specials=1 pour ne scraper que les jeux actuellement en réduction (rentabilité possible)
-        url = "https://store.steampowered.com/search/?category1=998&specials=1"
-        games_found = []
-        try:
-            async with session.get(url, headers=self.headers, timeout=10) as response:
-                response.raise_for_status()
-                text = await response.text()
-            soup = BeautifulSoup(text, 'html.parser')
-            
-            rows = soup.find_all('a', {'class': 'search_result_row'})
-            for row in rows:
-                game_url = row.get('href', '')
-                title_span = row.find('span', {'class': 'title'})
-                title = title_span.text if title_span else "Unknown Game"
-                
-                price_div = row.find('div', {'class': 'discount_final_price'})
-                if not price_div:
-                    continue
-                    
-                price_text = price_div.text.replace('€', '').replace('$', '').replace(',', '.').strip()
-                try:
-                    price = float(price_text)
-                except ValueError:
-                    continue
-                
-                app_ids_str = row.get('data-ds-appid', '')
-                app_ids = [int(i) for i in app_ids_str.split(',') if i.isdigit()]
-                
-                if game_url and app_ids:
-                    games_found.append({
-                        "name": title,
-                        "url": game_url,
-                        "price": price,
-                        "app_id": app_ids[0] # Un seul jeu
+        max_price = config.max_single_price()
+        games: Dict[int, Dict[str, Any]] = {}
+        for page in range(config.max_pages()):
+            entries = await self._fetch_search_page(session, page * PAGE_SIZE, {"category1": "998"})
+            if not entries:
+                break
+            for e in entries:
+                if e["kind"] == "App" and e["price"] <= max_price:
+                    games.setdefault(e["app_ids"][0], {
+                        "name": e["name"], "url": e["url"], "price": e["price"], "app_id": e["app_ids"][0],
                     })
-                    
-        except Exception as e:
-            print(f"❌ Erreur lors de la récupération des jeux uniques : {e}")
-            
-        return games_found
+            if entries[-1]["price"] > max_price:
+                break
+        return list(games.values())
 
-    async def has_card(self, session: aiohttp.ClientSession, app_id: int) -> bool:
+    async def fetch_bundles(self, session: aiohttp.ClientSession) -> List[Dict[str, Any]]:
         """
-        Vérifie si un jeu (app_id) possède des cartes Steam (category id: 29).
+        Récupère les packages et bundles (Sub_/Bundle_) en promotion.
+        Steam n'a plus de filtre de recherche dédié aux bundles : on les repère dans les
+        résultats via leur clé d'objet et on ne garde que ceux qui contiennent au moins 2 jeux.
         """
-        await self.rate_limiter.wait()
+        bundles: Dict[str, Dict[str, Any]] = {}
+        for page in range(max(2, config.max_pages() // 2)):
+            entries = await self._fetch_search_page(session, page * PAGE_SIZE, {})
+            if not entries:
+                break
+            for e in entries:
+                if e["kind"] in ("Sub", "Bundle") and len(e["app_ids"]) >= 2:
+                    key = f"{e['kind'].lower()}_{e['id']}"
+                    bundles.setdefault(key, {
+                        "name": e["name"], "url": e["url"], "price": e["price"],
+                        "app_ids": e["app_ids"], "bundle_id": key,
+                    })
+        return list(bundles.values())
+
+    async def has_card(self, session: aiohttp.ClientSession, app_id: int) -> Optional[bool]:
+        """
+        Vérifie si un jeu possède des cartes Steam (catégorie 29).
+        Renvoie None quand la réponse est inexploitable (ne pas confondre avec « pas de cartes »).
+        """
+        text = await get_text(session, self.url_app, headers=self.headers, limiter=self.rate_limiter,
+                              params={'appids': str(app_id), 'filters': 'categories', 'cc': 'fr'}, retries=2)
+        if text is None:
+            return None
         try:
-            params = {'appids': app_id}
-            async with session.get(self.url_app, headers=self.headers, params=params, timeout=10) as response:
-                response.raise_for_status()
-                data = await response.json()
-            
-            app_data = data.get(str(app_id), {})
-            
-            if not app_data.get('success'):
-                return False
-                
-            categories = app_data.get('data', {}).get('categories', [])
-            for cat in categories:
-                if cat.get('id') == 29:
-                    return True
-                    
+            app_data = json.loads(text).get(str(app_id), {})
+        except ValueError:
+            return None
+        if not app_data.get('success'):
             return False
-        except Exception as e:
-            print(f"❌ Erreur has_card pour app_id {app_id}: {redact(e)}")
-            return False
+        categories = app_data.get('data', {}).get('categories', [])
+        return any(cat.get('id') == 29 for cat in categories)

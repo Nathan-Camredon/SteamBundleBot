@@ -5,6 +5,7 @@ import time
 import json
 from bs4 import BeautifulSoup
 from typing import List, Dict, Any, Optional
+from src import config
 from src.utils.safeLog import redact
 
 class HumbleFetcher:
@@ -130,10 +131,18 @@ class HumbleFetcher:
                     for identifier, display_data in tier_display.items():
                         # Récupérer le prix
                         price_data = tier_pricing.get(identifier, {})
-                        amount = price_data.get('price|money', {}).get('amount')
+                        money = price_data.get('price|money', {})
+                        amount = money.get('amount')
                         if amount is None:
                             continue
-                        price = float(amount)
+                        currency = str(money.get('currency', 'USD')).upper()
+                        if currency == 'EUR':
+                            price = float(amount)
+                        elif currency == 'USD':
+                            price = round(float(amount) * config.usd_to_eur(), 2)
+                        else:
+                            print(f"⚠️ Devise Humble non gérée ({currency}), tier ignoré.")
+                            continue
                         
                         # Récupérer les jeux du Tier
                         machine_names = display_data.get('tier_item_machine_names', [])

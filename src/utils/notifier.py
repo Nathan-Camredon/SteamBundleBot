@@ -59,7 +59,8 @@ class DiscordNotifier:
         else:
             header = f"🎉 Le scan quotidien est terminé ! **{len(profitable_offers)}** offre(s) rentable(s) trouvée(s) :\n\n"
             lines = [
-                f"🔹 **{offer['title']}** ({offer['type']}) -> Profit estimé : **{offer['profit']}€**\n"
+                f"🔹 **{offer['title']}** ({offer['type']}) -> Profit estimé : **{offer['profit']}€**"
+                f" (ROI {offer.get('roi', 0):.0f}%)" + (f" — [lien]({offer['url']})" if offer.get('url') else "") + "\n"
                 for offer in profitable_offers
             ]
             messages = self._chunk_lines(header, lines)
@@ -103,4 +104,16 @@ class DiscordNotifier:
             ]
         }
         
+        return self._post(payload)
+
+    def send_alert(self, message: str) -> bool:
+        """
+        Envoie une alerte (problème de collecte, blocage Market...) sur Discord.
+        """
+        if not self.webhook_url:
+            return False
+        payload = {
+            "username": "SteamBundleBot",
+            "embeds": [{"title": "⚠️ Alerte SteamBundleBot", "description": message, "color": 16753920}]
+        }
         return self._post(payload)
