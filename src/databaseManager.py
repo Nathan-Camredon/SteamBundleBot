@@ -1,6 +1,7 @@
 import sqlite3
 import os
-from typing import List, Tuple, Optional
+from datetime import datetime, timedelta
+from typing import Dict, Any, Optional
 from src.game import Game
 from src.bundle import Bundle
 
@@ -53,6 +54,17 @@ class DatabaseManager:
                     item_id TEXT NOT NULL,
                     profit REAL NOT NULL,
                     date_found TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            ''')
+            # Cache des analyses (évite de re-interroger Steam pour les mêmes jeux)
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS app_cache (
+                    app_id INTEGER PRIMARY KEY,
+                    has_cards INTEGER,
+                    cards_checked_at TEXT,
+                    total_cards INTEGER,
+                    card_price REAL,
+                    price_checked_at TEXT
                 )
             ''')
             conn.commit()
@@ -111,3 +123,74 @@ class DatabaseManager:
             cursor = conn.cursor()
             cursor.execute('SELECT 1 FROM profitable_offers WHERE item_id = ?', (str(item_id),))
             return cursor.fetchone() is not None
+
+
+    def should_notify(self, item_id: str, profit: float, renotify_days: int) -> bool:
+        """
+        Décide s'il faut (re)notifier une offre : jamais notifiée, ou notifiée il y a plus
+        de `renotify_days` jours, ou profit nettement meilleur (+50 % et au moins +0,10 €).
+        """
+        with self._get_connection() as conn:
+            row = conn.execute(
+                'SELECT profit, date_found FROM profitable_offers WHERE item_id = ? ORDER BY id DESC LIMIT 1',
+                (str(item_id),)
+            ).fetchone()
+        if row is None:
+            return True
+        last_profit, date_found = row
+        try:
+            found_at = datetime.strptime(date_found, "%Y-%m-%d %H:%M:%S")
+        except (TypeError, ValueError):
+            return True
+        if datetime.utcnow() - found_at > timedelta(days=renotify_days):
+            return True
+        return profit >= last_profit * 1.5 and profit - last_profit >= 0.10
+
+    # --- Cache applications ---
+    @staticmethod
+    def _is_fresh(timestamp: Optional[str], max_age: timedelta) -> bool:
+        if not timestamp:
+            return False
+        try:
+            return datetime.utcnow() - datetime.strptime(timestamp, "%Y-%m-%d %H:%M:%S") <= max_age
+        except ValueError:
+            return False
+
+    @staticmethod
+    def _now() -> str:
+        return datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+
+    def get_app_cache(self, app_id: int, cards_ttl: timedelta, price_ttl: timedelta) -> Dict[str, Any]:
+        """
+        Renvoie les informations encore valides du cache : clés has_cards, total_cards, card_price
+        (None si absente ou périmée).
+        """
+        result: Dict[str, Any] = {"has_cards": None, "total_cards": None, "card_price": None}
+        with self._get_connection() as conn:
+            row = conn.execute(
+                'SELECT has_cards, cards_checked_at, total_cards, card_price, price_checked_at '
+                'FROM app_cache WHERE app_id = ?', (app_id,)
+            ).fetchone()
+        if row is None:
+            return result
+        has_cards, cards_at, total_cards, card_price, price_at = row
+        if has_cards is not None and self._is_fresh(cards_at, cards_ttl):
+            result["has_cards"] = bool(has_cards)
+        if card_price is not None and self._is_fresh(price_at, price_ttl):
+            result["total_cards"] = total_cards
+            result["card_price"] = card_price
+        return result
+
+    def save_has_cards(self, app_id: int, has_cards: bool) -> None:
+        with self._get_connection() as conn:
+            conn.execute('INSERT OR IGNORE INTO app_cache (app_id) VALUES (?)', (app_id,))
+            conn.execute('UPDATE app_cache SET has_cards = ?, cards_checked_at = ? WHERE app_id = ?',
+                         (int(has_cards), self._now(), app_id))
+            conn.commit()
+
+    def save_card_price(self, app_id: int, card_price: float, total_cards: int) -> None:
+        with self._get_connection() as conn:
+            conn.execute('INSERT OR IGNORE INTO app_cache (app_id) VALUES (?)', (app_id,))
+            conn.execute('UPDATE app_cache SET card_price = ?, total_cards = ?, price_checked_at = ? WHERE app_id = ?',
+                         (card_price, total_cards, self._now(), app_id))
+            conn.commit()
